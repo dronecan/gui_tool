@@ -19,7 +19,8 @@ def make_config_params(monkeypatch, selected, params):
     monkeypatch.setattr(node_properties, 'QFileDialog', Mock(return_value=Mock(
         getSaveFileName=Mock(return_value=(selected, '')),
         getOpenFileName=Mock(return_value=(selected, '')))))
-    config = SimpleNamespace(_params=params, save_param=Mock())
+    config = SimpleNamespace(_params=params, _fetch_in_progress=False, _load_in_progress=False,
+                             _start_param_load=Mock())
     config.param_as_string = lambda *args: node_properties.ConfigParams.param_as_string(config, *args)
     return config
 
@@ -54,4 +55,5 @@ def test_param_files_preserve_case_on_wsl_shares(monkeypatch, host):
 
     files[expected] = 'PARAM_A 1\nPARAM_B 5\n'
     node_properties.ConfigParams._do_load_from_file(config)
-    config.save_param.assert_called_once_with('PARAM_B', params[1].value, '5')
+    changes = config._start_param_load.call_args.args[0]
+    assert [(c.index, c.name, c.value.integer_value) for c in changes] == [(1, 'PARAM_B', 5)]
