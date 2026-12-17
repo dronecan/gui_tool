@@ -46,7 +46,6 @@ args = dict(
         'qtawesome>=1.4.0',
         'qtconsole>=4.2.0',
         'pyyaml>=5.1',
-        'easywebdav>=1.2',
         'pymonocypher',
         'numpy',
         'pyqt6',
@@ -120,7 +119,6 @@ if ('bdist_msi' in sys.argv) or ('build_exe' in sys.argv):
         'dronecan',
         'qtpy',
         'qtconsole',
-        'easywebdav',
     ]
     unpacked_eggs_dir = os.path.join('build', 'hatched_eggs')
     sys.path.insert(0, unpacked_eggs_dir)
