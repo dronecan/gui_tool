@@ -9,6 +9,7 @@
 import dronecan
 import os
 import datetime
+from collections import OrderedDict, deque, namedtuple
 from functools import partial
 from PyQt6.QtWidgets import QDialog, QGridLayout, QLabel, QLineEdit, QGroupBox, QVBoxLayout, QHBoxLayout, QStatusBar,\
     QHeaderView, QSpinBox, QCheckBox, QFileDialog, QApplication, QPlainTextEdit
@@ -30,6 +31,90 @@ REQUEST_PRIORITY = 30
 PARAM_FETCH_PIPELINE_DEPTH = 5
 PARAM_FETCH_MAX_RETRIES = 5
 PARAM_FETCH_RETRY_DELAY = 0.1
+
+# Loading a parameter file sends one GetSet request per changed parameter. Requests are paced by
+# responses: a new request goes out only when an earlier one has been answered or has given up,
+# so at most PARAM_LOAD_PIPELINE_DEPTH requests are outstanding on the bus at any time.
+PARAM_LOAD_PIPELINE_DEPTH = 1
+PARAM_LOAD_MAX_RETRIES = 3
+PARAM_LOAD_RETRY_DELAY = 0.1
+# Stop the load if this many params in a row time out after all their retries.
+PARAM_LOAD_MAX_CONSECUTIVE_TIMEOUTS = 3
+
+
+ParamChange = namedtuple('ParamChange', 'index name value')
+
+
+def make_param_value(value_type, str_value):
+    '''Build a param.Value of the given union field type from its string form.'''
+    if value_type == 'integer_value':
+        return dronecan.uavcan.protocol.param.Value(integer_value=int(str_value))
+    if value_type == 'real_value':
+        return dronecan.uavcan.protocol.param.Value(real_value=float(str_value))
+    if value_type == 'boolean_value':
+        return dronecan.uavcan.protocol.param.Value(
+            boolean_value=str_value.lower() in ['true', '1', 't', 'y', 'yes'])
+    if value_type == 'string_value':
+        return dronecan.uavcan.protocol.param.Value(string_value=str_value)
+    raise ValueError('unsupported parameter type %r' % value_type)
+
+
+def param_values_equal(a, b):
+    '''True if two param.Value unions hold the same type and value.'''
+    a_type = dronecan.get_active_union_field(a)
+    if a_type != dronecan.get_active_union_field(b):
+        return False
+    if a_type == 'empty':
+        return True
+    a_value, b_value = getattr(a, a_type), getattr(b, a_type)
+    if a_type == 'string_value':
+        return bytes(a_value) == bytes(b_value)
+    return a_value == b_value
+
+
+def _describe_unknown_names(names, limit=5):
+    '''Status text for names in a param file that the node does not have, or '' if there are none.'''
+    if not names:
+        return ''
+    shown = ', '.join(names[:limit]) + (', ...' if len(names) > limit else '')
+    return '%d name%s in the file not on the node (%s)' % (len(names), '' if len(names) == 1 else 's', shown)
+
+
+def build_param_load_changes(lines, params):
+    '''Compare the lines of a parameter file with the fetched parameters.
+
+    `params` must be the fetched parameter list, where params[i] is the parameter at index i.
+    Returns (changes, unknown_names): a ParamChange for each parameter whose value in the file differs
+    from the node's value, in file order, and the names in the file that the node does not have.
+    Raises ValueError if a line cannot be parsed, so that nothing is sent for a bad file.
+    '''
+    by_name = {str(p.name): (index, p) for index, p in enumerate(params)}
+    changes = OrderedDict()
+    unknown_names = []
+    for line_no, line in enumerate(lines, 1):
+        fields = line.split()
+        if not fields:
+            continue
+        if len(fields) < 2:
+            raise ValueError('line %d: expected "<name> <value>", got %r' % (line_no, line.strip()))
+        name, str_value = fields[0], fields[1]
+        if name not in by_name:
+            unknown_names.append(name)
+            continue
+        index, param = by_name[name]
+        try:
+            if AM32_Rtttl.is_am32_melody_param_from_file(name):
+                melody = AM32_Rtttl.to_am32_startup_melody(str_value, 128)['data']
+                value = dronecan.uavcan.protocol.param.Value(string_value=melody)
+            else:
+                value = make_param_value(dronecan.get_active_union_field(param.value), str_value)
+        except Exception as ex:
+            raise ValueError('line %d (%s): %s' % (line_no, name, ex)) from ex
+        if param_values_equal(value, param.value):
+            changes.pop(index, None)
+            continue
+        changes[index] = ParamChange(index, name, value)
+    return list(changes.values()), unknown_names
 
 
 class FieldValueWidget(QLineEdit):
@@ -592,6 +677,19 @@ class ConfigParams(QGroupBox):
         self._pending = {}   # {index: retry_count}
         self._received = {}  # {index: response} buffered awaiting in-order flush
 
+        # Paced param load state
+        self._load_in_progress = False
+        self._load_generation = 0
+        self._load_queue = deque()  # ParamChange entries not yet sent
+        self._load_in_flight = {}   # {index: retry_count}
+        self._load_total = 0
+        self._load_done = 0
+        self._load_failed = []
+        self._load_adjusted = []
+        self._load_not_found = []
+        self._load_unknown = ''
+        self._load_consecutive_timeouts = 0
+
         self._read_all_button = make_icon_button('fa6s.arrows-rotate', 'Fetch all config parameters from the node', self,
                                                  text='Fetch All', on_clicked=self._do_reload)
 
@@ -785,6 +883,9 @@ class ConfigParams(QGroupBox):
         if self._fetch_in_progress:
             self.window().show_message('Param fetch already in progress')
             return
+        if self._load_in_progress:
+            self.window().show_message('Wait for the param load to finish before fetching')
+            return
         self._fetch_generation += 1
         self._fetch_in_progress = True
         self._next_index_to_send = 0
@@ -837,67 +938,182 @@ class ConfigParams(QGroupBox):
                 f.write("%s %s\n" % (name, value_string))
         f.close()
 
-    def _on_send_response(self, e):
-        if e is None:
-            self.show_message('Request timed out')
-        else:
-            for i in range(len(self._params)):
-                p = self._params[i]
-                name = str(p.name)
-                if name == str(e.response.name):
-                    logger.info('set %s to %s' % (name, self.param_as_string(e.response.value)))
-                    self._table.item(i, self.VALUE_COLUMN).setText(self.param_as_string(e.response.value, AM32_Rtttl.is_am32_melody_param(p)))
-
-    def save_param(self, name, old_value, str_value):
-        value_type = dronecan.get_active_union_field(old_value)
-        v = old_value
-
-        if value_type == 'integer_value':
-            v.integer_value = int(str_value)
-        elif value_type == 'real_value':
-            v.real_value = float(str_value)
-        elif value_type == 'boolean_value':
-            v.boolean_value = str_value.lower() in ['true', '1', 't', 'y', 'yes']
-        elif value_type == 'string_value':
-            v.string_value = str_value
-        else:
-            raise RuntimeError('bad parameter type on save')
-
-        try:
-            request = dronecan.uavcan.protocol.param.GetSet.Request(name=name, value=v)
-            self._node.request(request, self._target_node_id, self._on_send_response, priority=REQUEST_PRIORITY)
-        except Exception as ex:
-            show_error('Node error', 'Could not send param set request', ex, self)
-
     def _do_load_from_file(self):
-        '''load parameters from a file'''
+        '''load parameters from a file, or cancel the load in progress'''
+        if self._load_in_progress:
+            self.cancel_param_load()
+            return
+        if self._fetch_in_progress:
+            self.window().show_message('Wait for the param fetch to finish')
+            return
+        if not self._params:
+            self.window().show_message('Fetch the params from the node before loading a file')
+            return
         param_file = QFileDialog().getOpenFileName(self, 'Select param file', '',
                                                    'Parameter files (*.parm);;All files (*.*)')
         if not param_file[0]:
             return
-        pdict = {}
-        for p in self._params:
-            pdict[str(p.name)] = p.value
 
         param_file = normalize_local_path(param_file[0])
         print("load from file", param_file)
-        f = open(param_file, "r")
-        for line in f.readlines():
-            a = line.split()
-            name = a[0]
-            if AM32_Rtttl.is_am32_melody_param_from_file(name):
-                try:
-                    value = AM32_Rtttl.to_am32_startup_melody(a[1], 128)['data']
-                except Exception as ex:
-                    show_error('Invalid Param', 'Detail:', ex, self)
-                    return
+        try:
+            with open(param_file, "r") as f:
+                changes, unknown_names = build_param_load_changes(f.readlines(), self._params)
+        except Exception as ex:
+            show_error('Invalid Param', 'Could not load %s; no params were sent.' % param_file, ex, self)
+            return
+        if unknown_names:
+            logger.warning('Param file %s has params the node does not have: %s',
+                           param_file, ', '.join(unknown_names))
+        self._start_param_load(changes, unknown_names)
+
+    def is_param_load_in_progress(self):
+        return self._load_in_progress
+
+    def param_load_progress(self):
+        '''(params done, params to load) for the load in progress.'''
+        return self._load_done, self._load_total
+
+    def cancel_param_load(self):
+        self._finish_param_load('cancelled')
+
+    def _start_param_load(self, changes, unknown_names=()):
+        '''Send the param changes to the node, pacing requests by the node's responses.
+
+        Each set is addressed by name: the DSDL reserves index access for listing params, and common
+        node implementations (e.g. AP_Periph, AM32) ignore a set that carries no name.
+        '''
+        unknown = _describe_unknown_names(unknown_names)
+        if not changes:
+            if unknown:
+                self.window().show_message('No params loaded: %s', unknown)
             else:
-                value = a[1]
-            if name in pdict:
-                s = self.param_as_string(pdict[name])
-                if s != value:
-                    self.save_param(name, pdict[name], value)
-        f.close()
+                self.window().show_message('Param file matches the node; nothing to load')
+            return
+        self._load_generation += 1
+        self._load_in_progress = True
+        self._load_queue = deque(changes)
+        self._load_in_flight = {}
+        self._load_total = len(changes)
+        self._load_done = 0
+        self._load_failed = []
+        self._load_adjusted = []
+        self._load_not_found = []
+        self._load_unknown = unknown
+        self._load_consecutive_timeouts = 0
+        self._load_from_file.setText('Cancel Load')
+        self.window().show_message('Loading %d params', self._load_total)
+        for _ in range(PARAM_LOAD_PIPELINE_DEPTH):
+            if not self._send_next_param_set():
+                break
+
+    def _send_next_param_set(self):
+        '''Send the next queued change, if any remain. Returns True if a request was sent.'''
+        if not self._load_in_progress or not self._load_queue:
+            return False
+        return self._send_param_set(self._load_queue.popleft(), 0, self._load_generation)
+
+    def _send_param_set(self, change, retry_count, generation):
+        if generation != self._load_generation:
+            return False  # load was aborted
+        self._load_in_flight[change.index] = retry_count
+        request = dronecan.uavcan.protocol.param.GetSet.Request(name=change.name, value=change.value)
+        try:
+            self._node.request(request, self._target_node_id,
+                               partial(self._on_param_set_response, change, generation),
+                               priority=REQUEST_PRIORITY)
+        except Exception as ex:
+            logger.error('Param set send error', exc_info=True)
+            self._load_in_flight.pop(change.index, None)
+            self._finish_param_load('could not send param set request for %s: %r' % (change.name, ex))
+            return False
+        return True
+
+    def _on_param_set_response(self, change, generation, e):
+        if generation != self._load_generation:
+            return  # stale response from a finished or aborted load
+        try:
+            self._handle_param_set_response(change, e)
+        except Exception as ex:
+            # Never leave a load half running: an exception here would otherwise propagate into the
+            # node's spin loop and stop the load with no summary.
+            logger.error('Param set response handling error', exc_info=True)
+            self._finish_param_load('internal error: %r' % ex)
+
+    def _handle_param_set_response(self, change, e):
+        if e is None:
+            retry_count = self._load_in_flight.get(change.index, 0) + 1
+            if retry_count <= PARAM_LOAD_MAX_RETRIES:
+                self._load_in_flight[change.index] = retry_count
+                self.window().show_message('Re-sending %s (retry %d/%d)',
+                                           change.name, retry_count, PARAM_LOAD_MAX_RETRIES)
+                self._node.defer(PARAM_LOAD_RETRY_DELAY,
+                                 partial(self._send_param_set, change, retry_count, self._load_generation))
+                return
+            self._load_in_flight.pop(change.index, None)
+            logger.error('Param set for %s timed out after %d retries', change.name, PARAM_LOAD_MAX_RETRIES)
+            self._load_failed.append(change.name)
+            self._load_done += 1
+            self._load_consecutive_timeouts += 1
+            if self._load_consecutive_timeouts >= PARAM_LOAD_MAX_CONSECUTIVE_TIMEOUTS:
+                self._finish_param_load('node stopped responding')
+                return
+        else:
+            self._load_in_flight.pop(change.index, None)
+            self._load_consecutive_timeouts = 0
+            self._load_done += 1
+            response = e.response
+            if str(response.name) != change.name:
+                # An empty name means the node has no param by that name (any more).
+                logger.error('Param set for %s: node replied with name %r', change.name, str(response.name))
+                self._load_not_found.append(change.name)
+            else:
+                self._params[change.index] = response
+                self._table.set_row(change.index, (change.index, response))
+                # set_row() shows the row again; keep the name filter applied
+                self._table.setRowHidden(change.index, not self._row_matches_name_filter(change.index))
+                if param_values_equal(response.value, change.value):
+                    logger.info('set %s to %s', change.name, self.param_as_string(response.value))
+                else:
+                    logger.warning('set %s: node kept %s', change.name, dronecan.to_yaml(response.value))
+                    self._load_adjusted.append(change.name)
+
+        self._send_next_param_set()
+        if not self._load_in_progress:
+            return  # the send failed and ended the load
+        if not self._load_in_flight:
+            self._finish_param_load()
+        else:
+            self.window().show_message('Loading params... %d of %d', self._load_done, self._load_total)
+
+    def _finish_param_load(self, abort_reason=None):
+        if not self._load_in_progress:
+            return
+        self._load_in_progress = False
+        self._load_generation += 1  # ignore anything still in flight
+        self._load_queue = deque()
+        self._load_in_flight = {}
+
+        not_set = len(self._load_failed) + len(self._load_adjusted) + len(self._load_not_found)
+        summary = '%d of %d params set' % (self._load_done - not_set, self._load_total)
+        if self._load_adjusted:
+            summary += '; node kept a different value for %s' % ', '.join(self._load_adjusted)
+        if self._load_not_found:
+            summary += '; not found on the node: %s' % ', '.join(self._load_not_found)
+        if self._load_failed:
+            summary += '; timed out: %s' % ', '.join(self._load_failed)
+        if self._load_unknown:
+            summary += '; %s' % self._load_unknown
+        if abort_reason:
+            message = 'Param load stopped (%s) after %s' % (abort_reason, summary)
+        else:
+            message = 'Param load finished: %s' % summary
+        logger.info(message)
+        try:
+            self._load_from_file.setText('Load From File')
+            self.window().show_message('%s', message)
+        except RuntimeError:
+            pass  # the window has been closed; the summary is in the log
 
     def _do_execute_opcode(self, opcode):
         request = dronecan.uavcan.protocol.param.ExecuteOpcode.Request(opcode=opcode)
@@ -953,6 +1169,29 @@ class NodePropertiesWindow(QDialog):
 
     def show_message(self, text, *fmt, duration=0):
         self._status_bar.showMessage(text % fmt, duration * 1000)
+
+    def _confirm_stop_param_load(self):
+        '''If a param load is running, ask whether to stop it. Returns True if the window may close.'''
+        if not self._config_params.is_param_load_in_progress():
+            return True
+        done, total = self._config_params.param_load_progress()
+        if not request_confirmation('Param load in progress',
+                                    'Only %d of %d params have been loaded. Closing stops the load and leaves '
+                                    'the node partly configured. Close anyway?' % (done, total), self):
+            return False
+        self._config_params.cancel_param_load()
+        return True
+
+    def closeEvent(self, event):
+        if self._confirm_stop_param_load():
+            super(NodePropertiesWindow, self).closeEvent(event)
+        else:
+            event.ignore()
+
+    def reject(self):
+        # Escape closes a dialog through reject(), not closeEvent()
+        if self._confirm_stop_param_load():
+            super(NodePropertiesWindow, self).reject()
 
     @property
     def target_node_id(self):
